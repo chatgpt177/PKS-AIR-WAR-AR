@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Light War AR</title>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#07131c;color:#eafcff;font-family:system-ui,sans-serif;height:100dvh;overflow:hidden;user-select:none;-webkit-user-select:none}
+video,canvas{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+.screen{position:fixed;inset:0;z-index:3;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:14px;padding:24px;background:#07131cee;text-align:center}
+h1{font-size:2.6rem;font-style:italic;color:#35e6ff;text-shadow:0 0 18px #35e6ff}
+input,button{font:inherit;font-size:1.15rem;padding:14px;border-radius:8px;border:2px solid #35e6ff;width:min(300px,100%);text-align:center}
+input{background:#000;color:#fff}
+button{background:#35e6ff;color:#04222b;font-weight:700}
+button.alt{background:transparent;color:#35e6ff}
+#hud{position:fixed;left:12px;right:12px;top:calc(12px + env(safe-area-inset-top));z-index:2;display:flex;gap:16px}
+.hp{flex:1;font-weight:700;text-shadow:0 1px 3px #000}
+.bar{height:14px;background:#0008;border:1px solid #fff8;margin-top:4px}
+.bar i{display:block;height:100%;width:100%;transition:width .2s}
+#aim{position:fixed;left:50%;top:50%;width:54px;height:54px;margin:-27px;border:3px solid #fff;border-radius:50%;z-index:2}
+#aim::after{content:"";position:absolute;inset:21px;background:currentColor;border-radius:50%}
+#aim.lock{border-color:#ff3b5c;color:#ff3b5c}
+#fire{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(28px + env(safe-area-inset-bottom));z-index:2;width:110px;height:110px;border-radius:50%;background:#ff3b5c;border:6px solid #fff;color:#fff}
+#msg{position:fixed;top:62%;width:100%;text-align:center;z-index:2;font-size:1.4rem;font-weight:700;text-shadow:0 1px 4px #000}
+#flash{position:fixed;inset:0;background:#ff0033;opacity:0;pointer-events:none;z-index:2;transition:opacity .25s}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<video id="v" autoplay playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="hud">
+  <div class="hp">คุณ <span id="n0">100</span><div class="bar"><i id="b0" style="background:#35e6ff"></i></div></div>
+  <div class="hp">คู่ต่อสู้ <span id="n1">100</span><div class="bar"><i id="b1" style="background:#ff3b5c"></i></div></div>
+</div>
+<div id="aim"></div><div id="msg"></div><div id="flash"></div>
+<button id="fire">ยิง</button>
+
+<div class="screen" id="lobby">
+  <h1>LIGHT WAR AR</h1>
+  <button id="host">สร้างห้อง</button>
+  <input id="code" inputmode="numeric" maxlength="5" placeholder="รหัสห้อง 5 หลัก">
+  <button class="alt" id="join">เข้าร่วมห้อง</button>
+  <p id="status">กำลังโหลดระบบตรวจจับคน…</p>
+</div>
+<div class="screen" id="end" hidden>
+  <h1 id="result"></h1>
+  <button id="again">เล่นอีกรอบ</button>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+const DMG=10, COOL=500;
+// วาง URL ของ Apps Script (ลงท้าย /exec) ตรงนี้
+const API='https://script.google.com/macros/s/AKfycbxdEJE-q39spjtnhagHYhSEtsHy9Pzpsyro9lLLyJSvSXPjTFrqBUVD22f8cE4YtvqY/exec';
+let model,room,isHost,hp=[100,100],people=[],seenAt=0,lastShot=0,audio,ready=false;
+
+const say=t=>$('status').textContent=t;
+function toast(t){$('msg').textContent=t;clearTimeout(toast.t);toast.t=setTimeout(()=>$('msg').textContent='',900)}
+function beep(f,d){if(!audio)return;const o=audio.createOscillator(),g=audio.createGain();o.type='sawtooth';o.frequency.setValueAtTime(f,audio.currentTime);o.frequency.exponentialRampToValueAtTime(80,audio.currentTime+d);g.gain.value=.15;o.connect(g).connect(audio.destination);o.start();o.stop(audio.currentTime+d)}
+
+cocoSsd.load({base:'lite_mobilenet_v2'}).then(m=>{model=m;say('พร้อมแล้ว สร้างหรือเข้าห้องได้เลย')}).catch(()=>say('โหลดระบบตรวจจับไม่ได้ ลองรีเฟรช'));
+
+async function camera(){
+  if(!model){say('รอโหลดระบบตรวจจับสักครู่');return false}
+  audio=audio||new (window.AudioContext||window.webkitAudioContext)();
+  if($('v').srcObject)return true;
+  try{
+    $('v').srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:{exact:'environment'}},audio:false});
+    await $('v').play();detect();return true;
+  }catch(e){say('เปิดกล้องหลังไม่ได้ ใช้มือถือ เปิดผ่าน https และกดอนุญาตกล้อง');return false}
+}
+
+async function detect(){
+  const v=$('v'),c=$('c'),x=c.getContext('2d');
+  try{
+    if(v.videoWidth){
+      people=(await model.detect(v)).filter(p=>p.class==='person'&&p.score>.5);
+      seenAt=Date.now();
+      c.width=innerWidth;c.height=innerHeight;
+      const s=Math.max(c.width/v.videoWidth,c.height/v.videoHeight);
+      const ox=(c.width-v.videoWidth*s)/2,oy=(c.height-v.videoHeight*s)/2;
+      x.strokeStyle='#35e6ff';x.lineWidth=3;
+      people.forEach(({bbox:[a,b,w,h]})=>x.strokeRect(ox+a*s,oy+b*s,w*s,h*s));
+      $('aim').className=onTarget()?'lock':'';
+    }
+  }catch(e){}
+  setTimeout(detect,80);
+}
+// เป้าอยู่กลางจอ = กลางวิดีโอ (ตัดขอบด้านข้างของกล่องเล็กน้อย)
+function onTarget(){
+  const x=$('v').videoWidth/2,y=$('v').videoHeight/2;
+  return Date.now()-seenAt<600&&people.some(({bbox:[a,b,w,h]})=>x>a+w*.15&&x<a+w*.85&&y>b&&y<b+h);
+}
+
+function show(){
+  const me=isHost?0:1;
+  [hp[me],hp[1-me]].forEach((h,i)=>{$('n'+i).textContent=h;$('b'+i).style.width=h+'%'});
+  const over=hp[0]<=0||hp[1]<=0;
+  $('end').hidden=!over;
+  if(over)$('result').textContent=hp[me]>0?'คุณชนะ':'คุณแพ้';
+}
+function feel(old){
+  const me=isHost?0:1;
+  if(hp[me]<old[me]){$('flash').style.opacity=.6;setTimeout(()=>$('flash').style.opacity=0,200);navigator.vibrate&&navigator.vibrate(200);toast('โดนยิง!');beep(200,.3)}
+  else if(hp[1-me]<old[1-me])toast('ยิงโดน -'+DMG);
+}
+async function api(a,extra={}){
+  const q=new URLSearchParams({a,code:room||'',me:isHost?0:1,t:Date.now(),...extra});
+  const d=await (await fetch(API+'?'+q)).json();
+  if(d.error)throw new Error(d.error);
+  return d;
+}
+function apply(d){
+  if(!ready&&d.n===2){ready=true;$('lobby').hidden=true;toast('เริ่มเกม!')}
+  const old=hp;hp=d.hp;feel(old);show();
+}
+let seq=0,done=0,id=0;
+async function send(a){
+  const n=++seq,g=id;
+  try{const d=await api(a);if(g===id&&n>done){done=n;apply(d)}}
+  catch(e){toast('เน็ตสะดุด')}
+}
+async function poll(g){
+  if(g!==id)return;
+  await send('state');
+  setTimeout(()=>poll(g),1000);
+}
+async function start(host,code){
+  isHost=host;room=code;ready=false;hp=[100,100];const g=++id;
+  say('กำลังเชื่อมต่อ…');
+  try{
+    const d=await api(host?'create':'join');
+    if(g!==id)return;
+    room=d.code;
+    if(host)say('รหัสห้อง '+room+' ส่งให้เพื่อน แล้วรอเข้าร่วม');
+    apply(d);poll(g);
+  }catch(e){say(e.message==='Failed to fetch'?'ต่อ Apps Script ไม่ได้ ตรวจ URL และสิทธิ์ Anyone':e.message)}
+}
+
+$('host').onclick=async()=>{if(await camera())start(true)};
+$('join').onclick=async()=>{
+  const code=$('code').value.trim();
+  if(!/^\d{5}$/.test(code))return say('ใส่รหัสให้ครบ 5 หลัก');
+  if(await camera())start(false,code);
+};
+$('fire').onclick=()=>{
+  if(!ready||Date.now()-lastShot<COOL||hp[0]<=0||hp[1]<=0)return;
+  lastShot=Date.now();beep(900,.18);
+  if(!onTarget())return toast('พลาด');
+  send('hit');
+};
+$('again').onclick=()=>{send('again')};
+</script>
+</body>
+</html>
